@@ -41,7 +41,8 @@ Because `ChatGPT.app` launches an interactive shell (`interactive: true`) and me
 ├── .codex/             # 1. ChatGPT.app (Desktop only — untouched)
 └── .codex-cli/
     ├── sub/            # 2. `codex`     (Terminal ChatGPT Subscription)
-    └── api/            # 3. `codex-api` (Terminal OpenAI API / Custom Proxy)
+    ├── api/            # 3. `codex-api` (Terminal OpenAI API / Custom Proxy)
+    └── raft/           # 4. Background Agent Runner (e.g. Raft Computer, optional)
 ```
 
 ## Quick Start (Script)
@@ -73,6 +74,26 @@ Codex CLI `0.175.0+` requires `wire_api = "responses"` (`wire_api = "chat"` is n
 ./scripts/codex-isolate.sh set-api \
   --base-url "https://your-proxy.example.com/v1" \
   --model "gpt-5-codex"
+```
+
+### Isolating Background Agent Runners (Raft Computer)
+
+Headless agent daemons (such as `raft-computer`) invoke the `codex` binary directly rather than running interactive shell functions. When `CODEX_HOME` is unset globally, those background runs fall back to `~/.codex` and flood `ChatGPT.app`'s `Recents` sidebar with automated agent threads.
+
+If `raft-computer` is installed on your Mac, `./scripts/codex-isolate.sh init` automatically adds a startup-probe guard to `~/.zshrc`:
+
+```zsh
+if [[ ${ZSH_EXECUTION_STRING:-} == *"/raft-computer' __print-env --nonce "* ]]; then
+  export CODEX_HOME="$HOME/.codex-cli/raft"
+  export CODEX_BIN="/opt/homebrew/bin/codex"
+fi
+```
+
+`ChatGPT.app` never triggers that guard, while `raft-computer` gets its own isolated `~/.codex-cli/raft` directory. After logging in via `codex login`, sync your subscription token to Raft and restart the daemon:
+
+```bash
+./scripts/codex-isolate.sh sync-raft-auth
+raft-computer restart
 ```
 
 ## Quick Start (AI Agent Skill)

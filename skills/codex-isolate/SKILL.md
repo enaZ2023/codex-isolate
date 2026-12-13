@@ -1,6 +1,6 @@
 ---
 name: codex-isolate
-description: Physically isolate standalone Codex CLI from the macOS ChatGPT desktop app (com.openai.codex), and split Codex CLI into separate Subscription (`codex`) and API (`codex-api`) environments. Use when a user wants to prevent ChatGPT.app and Codex CLI from sharing `~/.codex`, switch between ChatGPT subscription and OpenAI/third-party API keys in Codex CLI without logging out, or debug why ChatGPT.app hijacked `CODEX_HOME`.
+description: Physically isolate standalone Codex CLI and background agent runners (such as Raft Computer) from the macOS ChatGPT desktop app (com.openai.codex), and split Codex CLI into separate Subscription (`codex`), API (`codex-api`), and background runner (`raft`) environments. Use when a user wants to prevent ChatGPT.app, Codex CLI, and headless agents from sharing `~/.codex`, switch between ChatGPT subscription and OpenAI/third-party API keys without logging out, or debug why ChatGPT.app or background agents polluted `Recents` / hijacked `CODEX_HOME`.
 ---
 
 # Codex 3-Way Isolation (`codex-isolate`)
@@ -25,7 +25,11 @@ Use this skill from a **non-Codex agent** (such as Antigravity, Claude Code, or 
    - Passing `OPENAI_API_KEY=... codex` while `auth.json` holds ChatGPT OAuth tokens still routes through ChatGPT subscription on the default `openai` provider.
    - Custom providers in `config.toml` must set `wire_api = "responses"` (`wire_api = "chat"` is removed).
 
-5. **Never touches `~/.codex` destructively.**
+5. **Isolate headless background agent runners (e.g., Raft Computer) via startup-probe guards, never global `export`.**
+   - Background daemons like `raft-computer` invoke the standalone `codex` binary directly rather than interactive shell functions. With `CODEX_HOME` globally unset, they fall back to `~/.codex` and dump automated agent sessions into `ChatGPT.app`'s `Recents` sidebar.
+   - Because `raft-computer` captures environment variables using `ZSH_EXECUTION_STRING=".../raft-computer' __print-env --nonce ..."`, export `CODEX_HOME="$HOME/.codex-cli/raft"` and `CODEX_BIN` **only inside that `ZSH_EXECUTION_STRING` guard** (placed *after* `unset CODEX_HOME`). `ChatGPT.app` never matches that guard, while `raft-computer` gets its own isolated `~/.codex-cli/raft` directory.
+
+6. **Never touch `~/.codex` destructively.**
    - Leave `~/.codex` exclusively to `ChatGPT.app`. Never run `codex logout` against `~/.codex`.
 
 ## Target Directory Layout
@@ -33,6 +37,7 @@ Use this skill from a **non-Codex agent** (such as Antigravity, Claude Code, or 
 - `ChatGPT.app` (Desktop): `~/.codex`
 - Terminal Subscription (`codex`): `~/.codex-cli/sub`
 - Terminal API (`codex-api`): `~/.codex-cli/api`
+- Background Agent Runner (`raft-computer`, optional): `~/.codex-cli/raft`
 
 ## Execution Procedure
 
@@ -69,9 +74,14 @@ Run `scripts/codex-isolate.sh init` (or apply the exact equivalent if running st
    codex-api() {
      CODEX_HOME="$HOME/.codex-cli/api" command /opt/homebrew/bin/codex "$@"
    }
+   # Optional: when raft-computer is installed, isolate its headless Codex sessions too
+   if [[ ${ZSH_EXECUTION_STRING:-} == *"/raft-computer' __print-env --nonce "* ]]; then
+     export CODEX_HOME="$HOME/.codex-cli/raft"
+     export CODEX_BIN="/opt/homebrew/bin/codex"
+   fi
    # <<< codex-isolate <<<
    ```
-   *(Replace `/opt/homebrew/bin/codex` with the actual standalone `codex` binary path on the user's machine.)*
+   *(Replace `/opt/homebrew/bin/codex` with the actual standalone `codex` binary path on the user's machine. If `raft-computer` is present, copy `~/.codex-cli/sub/auth.json` to `~/.codex-cli/raft/auth.json` with mode `600` and run `raft-computer restart`.)*
 
 4. **If `ChatGPT.app` was previously hijacked into another directory** by an old `export CODEX_HOME`:
    - Confirm the user has no active unsaved desktop generation, gracefully quit `ChatGPT.app`, clean desktop-injected artifacts (`computer-use`, `node_repl` blocks) from the CLI directory, and relaunch `ChatGPT.app` so it reattaches to `~/.codex`.

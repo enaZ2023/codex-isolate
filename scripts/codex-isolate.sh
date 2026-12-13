@@ -1,15 +1,17 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# codex-isolate: 3-way physical isolation for ChatGPT Desktop & Codex CLI (Subscription + API)
+# codex-isolate: Physical isolation for ChatGPT Desktop, Codex CLI (Sub + API), and Background Runners (Raft)
 # Isolates:
-#   1. ChatGPT.app (macOS Desktop) -> ~/.codex
-#   2. Terminal Subscription (`codex`) -> ~/.codex-cli/sub
-#   3. Terminal API (`codex-api`)      -> ~/.codex-cli/api
+#   1. ChatGPT.app (macOS Desktop)      -> ~/.codex
+#   2. Terminal Subscription (`codex`)  -> ~/.codex-cli/sub
+#   3. Terminal API (`codex-api`)       -> ~/.codex-cli/api
+#   4. Raft Background Runner (optional)-> ~/.codex-cli/raft
 
 ISOLATE_ROOT="${CODEX_ISOLATE_ROOT:-$HOME/.codex-cli}"
 SUB_HOME="$ISOLATE_ROOT/sub"
 API_HOME="$ISOLATE_ROOT/api"
+RAFT_HOME="$ISOLATE_ROOT/raft"
 DESKTOP_HOME="$HOME/.codex"
 
 MARKER_START="# >>> codex-isolate >>>"
@@ -97,28 +99,40 @@ remove_rc_block() {
   fi
 }
 
+has_raft_computer() {
+  command -v raft-computer >/dev/null 2>&1 || [[ -x "$HOME/.local/bin/raft-computer" ]]
+}
+
 write_rc_block() {
   local rc_file="$1"
   local codex_bin="$2"
+  local enable_raft="${3:-0}"
 
   touch "$rc_file"
   remove_rc_block "$rc_file"
 
-  cat >> "$rc_file" <<EOF
-
-$MARKER_START
-# Do NOT export CODEX_HOME globally: ChatGPT.app probes interactive shell env on startup
-# and merges exported variables into its own process.env.
-unset CODEX_HOME
-unalias codex codex-api 2>/dev/null || true
-codex() {
-  CODEX_HOME="$SUB_HOME" command "$codex_bin" "\$@"
-}
-codex-api() {
-  CODEX_HOME="$API_HOME" command "$codex_bin" "\$@"
-}
-$MARKER_END
-EOF
+  {
+    echo ""
+    echo "$MARKER_START"
+    echo "# Do NOT export CODEX_HOME globally: ChatGPT.app probes interactive shell env on startup"
+    echo "# and merges exported variables into its own process.env."
+    echo "unset CODEX_HOME"
+    echo "unalias codex codex-api 2>/dev/null || true"
+    echo "codex() {"
+    echo "  CODEX_HOME=\"$SUB_HOME\" command \"$codex_bin\" \"\$@\""
+    echo "}"
+    echo "codex-api() {"
+    echo "  CODEX_HOME=\"$API_HOME\" command \"$codex_bin\" \"\$@\""
+    echo "}"
+    if [[ "$enable_raft" == "1" ]]; then
+      echo "# Scoped strictly to Raft Computer's __print-env startup probe (invisible to ChatGPT.app):"
+      echo "if [[ \${ZSH_EXECUTION_STRING:-} == *\"/raft-computer' __print-env --nonce \"* ]]; then"
+      echo "  export CODEX_HOME=\"$RAFT_HOME\""
+      echo "  export CODEX_BIN=\"$codex_bin\""
+      echo "fi"
+    fi
+    echo "$MARKER_END"
+  } >> "$rc_file"
 }
 
 check_desktop_hijack() {
@@ -135,27 +149,72 @@ check_desktop_hijack() {
 }
 
 cmd_init() {
-  local codex_bin rc_file
+  local codex_bin rc_file raft_mode="auto" enable_raft="0"
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --with-raft) raft_mode="yes"; shift ;;
+      --no-raft)   raft_mode="no"; shift ;;
+      *)
+        echo "Unknown option for init: $1" >&2
+        echo "Usage: codex-isolate.sh init [--with-raft | --no-raft]" >&2
+        return 1
+        ;;
+    esac
+  done
+
   codex_bin="$(resolve_codex_bin)"
   rc_file="$(detect_rc_file)"
+
+  if [[ "$raft_mode" == "yes" ]] || { [[ "$raft_mode" == "auto" ]] && has_raft_computer; }; then
+    enable_raft="1"
+  fi
 
   mkdir -p -m 700 "$ISOLATE_ROOT"
   ensure_file_store_config "$SUB_HOME" "Terminal Subscription"
   ensure_file_store_config "$API_HOME" "Terminal API"
-  write_rc_block "$rc_file" "$codex_bin"
+  if [[ "$enable_raft" == "1" ]]; then
+    ensure_file_store_config "$RAFT_HOME" "Raft Background Runner"
+    if [[ ! -f "$RAFT_HOME/auth.json" && -f "$SUB_HOME/auth.json" ]]; then
+      cp "$SUB_HOME/auth.json" "$RAFT_HOME/auth.json"
+      chmod 600 "$RAFT_HOME/auth.json"
+    fi
+  fi
+  write_rc_block "$rc_file" "$codex_bin" "$enable_raft"
 
-  echo "Initialized 3-way Codex isolation:"
+  echo "Initialized Codex isolation:"
   echo "  Codex CLI binary : $codex_bin"
   echo "  Shell rc updated : $rc_file"
   echo "  1. Desktop App   : $DESKTOP_HOME (untouched)"
   echo "  2. CLI Sub       : $SUB_HOME   -> run 'codex'"
   echo "  3. CLI API       : $API_HOME   -> run 'codex-api'"
+  if [[ "$enable_raft" == "1" ]]; then
+    echo "  4. Raft Runner   : $RAFT_HOME  -> scoped via raft-computer __print-env"
+  fi
   echo ""
   check_desktop_hijack
   echo "Next steps:"
   echo "  1. Reload your shell : source $rc_file"
   echo "  2. Login subscription: codex login"
   echo "  3. Set API key       : ./scripts/codex-isolate.sh set-api"
+  if [[ "$enable_raft" == "1" ]]; then
+    echo "  4. Sync Raft auth    : ./scripts/codex-isolate.sh sync-raft-auth && raft-computer restart"
+  fi
+}
+
+cmd_sync_raft_auth() {
+  ensure_file_store_config "$RAFT_HOME" "Raft Background Runner"
+  if [[ -f "$SUB_HOME/auth.json" ]]; then
+    cp "$SUB_HOME/auth.json" "$RAFT_HOME/auth.json"
+    chmod 600 "$RAFT_HOME/auth.json"
+    echo "Copied subscription credentials from $SUB_HOME/auth.json -> $RAFT_HOME/auth.json"
+  elif [[ -f "$DESKTOP_HOME/auth.json" ]]; then
+    cp "$DESKTOP_HOME/auth.json" "$RAFT_HOME/auth.json"
+    chmod 600 "$RAFT_HOME/auth.json"
+    echo "Copied subscription credentials from $DESKTOP_HOME/auth.json -> $RAFT_HOME/auth.json"
+  else
+    echo "Error: no auth.json found in $SUB_HOME or $DESKTOP_HOME. Run 'codex login' first." >&2
+    return 1
+  fi
 }
 
 cmd_set_api() {
@@ -276,6 +335,15 @@ cmd_status() {
   else
     echo "    Not initialized (run: codex-isolate.sh init)"
   fi
+  if [[ -d "$RAFT_HOME" ]] || has_raft_computer; then
+    echo "[4] Raft Background Runner ($RAFT_HOME)"
+    if [[ -d "$RAFT_HOME" ]]; then
+      printf "    Auth status : "
+      CODEX_HOME="$RAFT_HOME" "$codex_bin" login status 2>&1 || true
+    else
+      echo "    Detected raft-computer, not initialized yet (run: codex-isolate.sh init --with-raft)"
+    fi
+  fi
   check_desktop_hijack
 }
 
@@ -287,6 +355,11 @@ cmd_doctor() {
   echo ""
   echo "=== Doctor: Terminal API ($API_HOME) ==="
   CODEX_HOME="$API_HOME" "$codex_bin" --strict-config doctor --summary || true
+  if [[ -d "$RAFT_HOME" ]]; then
+    echo ""
+    echo "=== Doctor: Raft Background Runner ($RAFT_HOME) ==="
+    CODEX_HOME="$RAFT_HOME" "$codex_bin" --strict-config doctor --summary || true
+  fi
 }
 
 cmd_uninstall() {
@@ -302,10 +375,11 @@ usage() {
 Usage: $(basename "$0") <command> [options]
 
 Commands:
-  init                                          Set up 3-way physical isolation in shell rc and ~/.codex-cli/{sub,api}
-  status                                        Show isolation health and login status across Desktop, CLI Sub, and CLI API
+  init [--with-raft|--no-raft]                  Set up physical isolation in shell rc and ~/.codex-cli/{sub,api[,raft]}
+  status                                        Show isolation health and login status across all environments
   set-api [--base-url URL] [--model MODEL_ID]   Configure official OpenAI API key or a custom Responses-compatible endpoint
-  doctor                                        Run 'codex --strict-config doctor' on both isolated CLI environments
+  sync-raft-auth                                Copy subscription auth.json into ~/.codex-cli/raft for Raft Computer agents
+  doctor                                        Run 'codex --strict-config doctor' across isolated CLI environments
   uninstall                                     Remove shell wrapper functions from shell rc (preserves data files)
 EOF
 }
@@ -314,11 +388,12 @@ main() {
   local cmd="${1:-status}"
   shift || true
   case "$cmd" in
-    init)      cmd_init "$@" ;;
-    status)    cmd_status "$@" ;;
-    set-api)   cmd_set_api "$@" ;;
-    doctor)    cmd_doctor "$@" ;;
-    uninstall) cmd_uninstall "$@" ;;
+    init)           cmd_init "$@" ;;
+    status)         cmd_status "$@" ;;
+    set-api)        cmd_set_api "$@" ;;
+    sync-raft-auth) cmd_sync_raft_auth "$@" ;;
+    doctor)         cmd_doctor "$@" ;;
+    uninstall)      cmd_uninstall "$@" ;;
     -h|--help|help) usage ;;
     *)
       echo "Unknown command: $cmd" >&2

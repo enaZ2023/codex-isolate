@@ -43,7 +43,8 @@
 ├── .codex/             # 1. ChatGPT.app 桌面端独占（原封不动）
 └── .codex-cli/
     ├── sub/            # 2. `codex`     终端 ChatGPT 订阅模式
-    └── api/            # 3. `codex-api` 终端 OpenAI 官方 API / 第三方中转站
+    ├── api/            # 3. `codex-api` 终端 OpenAI 官方 API / 第三方中转站
+    └── raft/           # 4. 后台 Agent 服务（如 Raft Computer，按需自动启用）
 ```
 
 ## 快速开始（直接跑脚本）
@@ -75,6 +76,26 @@ codex login
 ./scripts/codex-isolate.sh set-api \
   --base-url "https://your-proxy.example.com/v1" \
   --model "gpt-5-codex"
+```
+
+### 隔离后台常驻 Agent 服务（如 Raft Computer）
+
+像 `raft-computer` 这类后台守护进程是直接拉起 `codex` 二进制文件的，不走人工终端的 Shell 函数。全局清空 `CODEX_HOME` 后，后台定时唤醒的 Agent 会默认回退到 `~/.codex`，把自动跑出来的临时会话全刷进 `ChatGPT.app` 左侧的 `Recents` 列表里。
+
+如果本机装了 `raft-computer`，跑 `./scripts/codex-isolate.sh init` 时会自动在 `~/.zshrc` 末尾加上一段只对 Raft 启动探针生效的判断：
+
+```zsh
+if [[ ${ZSH_EXECUTION_STRING:-} == *"/raft-computer' __print-env --nonce "* ]]; then
+  export CODEX_HOME="$HOME/.codex-cli/raft"
+  export CODEX_BIN="/opt/homebrew/bin/codex"
+fi
+```
+
+`ChatGPT.app` 启动不会命中这个条件，依然拿不到 `CODEX_HOME`；而 `raft-computer` 会单独读写 `~/.codex-cli/raft`。终端执行完 `codex login` 后，把订阅凭证同步给 Raft 并重启后台服务即可：
+
+```bash
+./scripts/codex-isolate.sh sync-raft-auth
+raft-computer restart
 ```
 
 ## 用其他 AI Agent 自动执行（Skill 模式）
